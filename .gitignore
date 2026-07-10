@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environments
+.env
+.venv/
+venv/
+env/
+
+# Local data and outputs
+data/
+outputs/
+runs/
+
+# Model artifacts
+*.pth
+*.pt
+*.ckpt
+*.onnx
+*.engine
+
+# Logs and generated files
+*.log
+events.out.tfevents.*
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
