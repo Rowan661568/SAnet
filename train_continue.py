@@ -62,6 +62,7 @@ from paths import (
     NUM_DETECTOR_CLASSES,
     MODEL_INPUT_SIZE,
 )
+from fair1m_labels import FAIR1M_CLASSES_LIST
 
 
 def _checkpoint_compatible_with_r50_fpn(state_dict):
@@ -96,15 +97,17 @@ class ParallelLossWrapper(nn.Module):
 
 
 class FastEvaluator:
+    """与 train.py 一致：按小类等权计算验证指标。"""
     def __init__(self, iou_thresh=0.5, conf_thresh=0.5):
         self.iou_thresh = iou_thresh
         self.conf_thresh = conf_thresh
         self.reset()
 
     def reset(self):
-        self.tp = 0
-        self.fp = 0
-        self.fn = 0
+        self.class_stats = {
+            class_id: {"tp": 0, "fp": 0, "fn": 0}
+            for class_id in range(1, NUM_DETECTOR_CLASSES)
+        }
         self.total_iou = 0.0
         self.match_count = 0
 
@@ -117,10 +120,12 @@ class FastEvaluator:
             p_boxes, p_labels, p_scores = p_boxes[keep], p_labels[keep], p_scores[keep]
 
             if len(t_boxes) == 0:
-                self.fp += len(p_boxes)
+                for label in p_labels.tolist():
+                    self.class_stats[int(label)]["fp"] += 1
                 continue
             if len(p_boxes) == 0:
-                self.fn += len(t_boxes)
+                for label in t_labels.tolist():
+                    self.class_stats[int(label)]["fn"] += 1
                 continue
 
             sort_idx = torch.argsort(p_scores, descending=True)
@@ -138,20 +143,43 @@ class FastEvaluator:
                         best_iou = ious[p_idx, t_idx]
                         best_gt_idx = t_idx
                 if best_iou >= self.iou_thresh:
-                    self.tp += 1
+                    self.class_stats[int(p_lbl)]["tp"] += 1
                     self.total_iou += best_iou.item()
                     self.match_count += 1
                     matched_gt.add(best_gt_idx)
                 else:
-                    self.fp += 1
-            self.fn += len(t_boxes) - len(matched_gt)
+                    self.class_stats[int(p_lbl)]["fp"] += 1
+            for t_idx, t_lbl in enumerate(t_labels):
+                if t_idx not in matched_gt:
+                    self.class_stats[int(t_lbl)]["fn"] += 1
 
     def compute(self):
-        precision = self.tp / (self.tp + self.fp + 1e-6)
-        recall = self.tp / (self.tp + self.fn + 1e-6)
+        recall_values = []
+        false_alarm_values = []
+        per_class = []
+        for class_id, stats in self.class_stats.items():
+            tp, fp, fn = stats["tp"], stats["fp"], stats["fn"]
+            gt_count = tp + fn
+            pred_count = tp + fp
+            recall_i = tp / gt_count if gt_count else None
+            false_alarm_i = fp / pred_count if pred_count else 0.0
+            if recall_i is not None:
+                recall_values.append(recall_i)
+            false_alarm_values.append(false_alarm_i)
+            per_class.append({
+                "class_id": class_id,
+                "name": FAIR1M_CLASSES_LIST[class_id - 1],
+                "tp": tp, "fp": fp, "fn": fn,
+                "recall": recall_i,
+                "false_alarm_rate": false_alarm_i,
+            })
+
+        recall = sum(recall_values) / len(recall_values) if recall_values else 0.0
+        false_alarm_rate = sum(false_alarm_values) / len(false_alarm_values)
+        precision = 1.0 - false_alarm_rate
         f1 = 2 * precision * recall / (precision + recall + 1e-6)
         miou = self.total_iou / (self.match_count + 1e-6) if self.match_count > 0 else 0.0
-        return precision, recall, f1, miou
+        return precision, recall, false_alarm_rate, f1, miou, per_class
 
 
 class EarlyStopping:
@@ -380,14 +408,23 @@ def train_continue():
     best_save_path = CONTINUE_BEST
 
     print("=== 续训前基线验证（原始 resume 权重） ===")
-    base_precision, base_recall, base_f1, base_miou = _evaluate(model, val_loader, device, evaluator)
+    (
+        base_precision,
+        base_recall,
+        base_false_alarm_rate,
+        base_f1,
+        base_miou,
+        base_per_class,
+    ) = _evaluate(model, val_loader, device, evaluator)
     writer.add_scalar("Baseline/Precision", base_precision, 0)
-    writer.add_scalar("Baseline/Recall", base_recall, 0)
+    writer.add_scalar("Baseline/Macro_Recall_25class", base_recall, 0)
+    writer.add_scalar("Baseline/Macro_False_Alarm_Rate_25class", base_false_alarm_rate, 0)
     writer.add_scalar("Baseline/F1_Score", base_f1, 0)
     writer.add_scalar("Baseline/mIoU", base_miou, 0)
     print(
-        f"    Baseline P/R/F1/mIoU: "
-        f"{base_precision:.4f} / {base_recall:.4f} / {base_f1:.4f} / {base_miou:.4f}"
+        f"    Baseline 宏平均 P/R/虚警率/F1/mIoU: "
+        f"{base_precision:.4f} / {base_recall:.4f} / {base_false_alarm_rate:.4f} / "
+        f"{base_f1:.4f} / {base_miou:.4f}"
     )
     early_stopper.best_score = base_f1
     print("    后续只有超过 baseline F1 的续训权重才会保存为 continue_best。")
@@ -439,9 +476,12 @@ def train_continue():
             or epoch + 1 == args.epochs
         )
         if run_validation:
-            precision, recall, f1_score, miou = _evaluate(model, val_loader, device, evaluator)
+            precision, recall, false_alarm_rate, f1_score, miou, per_class = _evaluate(
+                model, val_loader, device, evaluator
+            )
         else:
-            precision = recall = f1_score = miou = float("nan")
+            precision = recall = false_alarm_rate = f1_score = miou = float("nan")
+            per_class = []
             print(f"[*] 跳过本 epoch 验证（val_interval={args.val_interval}）")
         avg_train_loss = epoch_loss_total / len(train_loader)
         current_lr = optimizer.param_groups[0]["lr"]
@@ -451,7 +491,8 @@ def train_continue():
         writer.add_scalar("Training/Learning_Rate", current_lr, epoch + 1)
         if run_validation:
             writer.add_scalar("Validation/Precision", precision, epoch + 1)
-            writer.add_scalar("Validation/Recall", recall, epoch + 1)
+            writer.add_scalar("Validation/Macro_Recall_25class", recall, epoch + 1)
+            writer.add_scalar("Validation/Macro_False_Alarm_Rate_25class", false_alarm_rate, epoch + 1)
             writer.add_scalar("Validation/F1_Score", f1_score, epoch + 1)
             writer.add_scalar("Validation/mIoU", miou, epoch + 1)
 
@@ -459,7 +500,13 @@ def train_continue():
         print(f"=== Epoch {epoch+1} 完成{restart_tag} ===")
         print(f"    Train Loss: {avg_train_loss:.4f} | LR: {current_lr:.6f}")
         if run_validation:
-            print(f"    Val P/R/F1/mIoU: {precision:.4f} / {recall:.4f} / {f1_score:.4f} / {miou:.4f}")
+            print(
+                f"    Val 宏平均 P/R/虚警率/F1/mIoU: {precision:.4f} / {recall:.4f} / "
+                f"{false_alarm_rate:.4f} / {f1_score:.4f} / {miou:.4f}"
+            )
+            classes_without_gt = [x["name"] for x in per_class if x["recall"] is None]
+            if classes_without_gt:
+                print("    [!] 验证集缺少 GT 的类别（不参与召回宏平均）: " + ", ".join(classes_without_gt))
 
         model_to_save = model.module if isinstance(model, nn.DataParallel) else model
         if isinstance(model_to_save, ParallelLossWrapper):

@@ -45,6 +45,7 @@ from paths import (
     NUM_DETECTOR_CLASSES,
     MODEL_INPUT_SIZE,
 )
+from fair1m_labels import FAIR1M_CLASSES_LIST
 
 
 def _checkpoint_compatible_with_r50_fpn(state_dict):
@@ -93,15 +94,21 @@ class ParallelLossWrapper(nn.Module):
 # 🌟 极速在线评估器 (Fast Evaluator)
 # ==========================================
 class FastEvaluator:
+    """按小类等权统计检测指标（初赛口径）。
+
+    每个小类先独立累计 TP/FP/FN，再对 25 个小类的指标做宏平均，
+    避免样本数多的小类主导验证集指标。虚警率定义为 FP / (TP + FP)。
+    """
     def __init__(self, iou_thresh=0.5, conf_thresh=0.5):
         self.iou_thresh = iou_thresh
         self.conf_thresh = conf_thresh
         self.reset()
 
     def reset(self):
-        self.tp = 0
-        self.fp = 0
-        self.fn = 0
+        self.class_stats = {
+            class_id: {"tp": 0, "fp": 0, "fn": 0}
+            for class_id in range(1, NUM_DETECTOR_CLASSES)
+        }
         self.total_iou = 0.0
         self.match_count = 0
 
@@ -114,10 +121,12 @@ class FastEvaluator:
             p_boxes, p_labels, p_scores = p_boxes[keep], p_labels[keep], p_scores[keep]
 
             if len(t_boxes) == 0:
-                self.fp += len(p_boxes)
+                for label in p_labels.tolist():
+                    self.class_stats[int(label)]["fp"] += 1
                 continue
             if len(p_boxes) == 0:
-                self.fn += len(t_boxes)
+                for label in t_labels.tolist():
+                    self.class_stats[int(label)]["fn"] += 1
                 continue
 
             sort_idx = torch.argsort(p_scores, descending=True)
@@ -138,21 +147,47 @@ class FastEvaluator:
                         best_gt_idx = t_idx
 
                 if best_iou >= self.iou_thresh:
-                    self.tp += 1
+                    self.class_stats[int(p_lbl)]["tp"] += 1
                     self.total_iou += best_iou.item()
                     self.match_count += 1
                     matched_gt.add(best_gt_idx)
                 else:
-                    self.fp += 1
+                    self.class_stats[int(p_lbl)]["fp"] += 1
 
-            self.fn += (len(t_boxes) - len(matched_gt))
+            for t_idx, t_lbl in enumerate(t_labels):
+                if t_idx not in matched_gt:
+                    self.class_stats[int(t_lbl)]["fn"] += 1
 
     def compute(self):
-        precision = self.tp / (self.tp + self.fp + 1e-6)
-        recall = self.tp / (self.tp + self.fn + 1e-6)
+        # 若验证集恰好没有某个小类的 GT，该类召回率无定义，不能把它当作
+        # 0 拉低宏平均；会在下方打印明确警告。正式验证集应覆盖全部 25 类。
+        recall_values = []
+        false_alarm_values = []
+        per_class = []
+        for class_id, stats in self.class_stats.items():
+            tp, fp, fn = stats["tp"], stats["fp"], stats["fn"]
+            gt_count = tp + fn
+            pred_count = tp + fp
+            recall_i = tp / gt_count if gt_count else None
+            # 没有该类检出框时不存在虚警；按 0 计，且仍保留该小类的权重。
+            false_alarm_i = fp / pred_count if pred_count else 0.0
+            if recall_i is not None:
+                recall_values.append(recall_i)
+            false_alarm_values.append(false_alarm_i)
+            per_class.append({
+                "class_id": class_id,
+                "name": FAIR1M_CLASSES_LIST[class_id - 1],
+                "tp": tp, "fp": fp, "fn": fn,
+                "recall": recall_i,
+                "false_alarm_rate": false_alarm_i,
+            })
+
+        recall = sum(recall_values) / len(recall_values) if recall_values else 0.0
+        false_alarm_rate = sum(false_alarm_values) / len(false_alarm_values)
+        precision = 1.0 - false_alarm_rate
         f1 = 2 * precision * recall / (precision + recall + 1e-6)
         miou = self.total_iou / (self.match_count + 1e-6) if self.match_count > 0 else 0.0
-        return precision, recall, f1, miou
+        return precision, recall, false_alarm_rate, f1, miou, per_class
 
 # ==========================================
 # 🌟 早停策略监控器 (带新手保护期)
@@ -188,8 +223,8 @@ class EarlyStopping:
 
 def train_sanet():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    num_epochs = 24
-    batch_size = 4
+    num_epochs = 48
+    batch_size = 8
     num_workers = 8      
     
     save_dir = OUTPUT_DIR
@@ -321,21 +356,27 @@ def train_sanet():
                 detections = model(images, sa_labels=sa_labels)
                 evaluator.update(detections, targets)
                 
-        precision, recall, f1_score, miou = evaluator.compute()
+        precision, recall, false_alarm_rate, f1_score, miou, per_class = evaluator.compute()
         avg_train_loss = epoch_loss_total / len(train_loader)
         current_lr = optimizer.param_groups[0]['lr']
+        classes_without_gt = [x["name"] for x in per_class if x["recall"] is None]
         
         writer.add_scalar('Epoch_Average/Train_Loss', avg_train_loss, epoch + 1)
         writer.add_scalar('Training/Learning_Rate', current_lr, epoch + 1)
         writer.add_scalar('Validation/Precision', precision, epoch + 1)
-        writer.add_scalar('Validation/Recall', recall, epoch + 1)
+        writer.add_scalar('Validation/Macro_Recall_25class', recall, epoch + 1)
+        writer.add_scalar('Validation/Macro_False_Alarm_Rate_25class', false_alarm_rate, epoch + 1)
         writer.add_scalar('Validation/F1_Score', f1_score, epoch + 1)
         writer.add_scalar('Validation/mIoU', miou, epoch + 1)
 
         print(f"=== Epoch {epoch+1} 完成 ===")
         print(f"    Train Loss : {avg_train_loss:.4f} | LR: {current_lr:.6f}")
-        print(f"    Val Precision: {precision:.4f} | Val Recall: {recall:.4f}")
-        print(f"    Val F1-Score : {f1_score:.4f} | Val mIoU: {miou:.4f}")
+        print(f"    Val 宏平均召回率 (25 小类): {recall:.4f}")
+        print(f"    Val 宏平均虚警率 (25 小类): {false_alarm_rate:.4f}")
+        print(f"    Val 宏平均 Precision: {precision:.4f} | F1-Score: {f1_score:.4f} | mIoU: {miou:.4f}")
+        if classes_without_gt:
+            print("    [!] 验证集缺少 GT 的类别（不参与召回宏平均）: "
+                  + ", ".join(classes_without_gt))
         
         save_path = os.path.join(save_dir, f"sanet_epoch_{epoch+1}.pth")
         
